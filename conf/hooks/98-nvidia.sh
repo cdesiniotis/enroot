@@ -70,8 +70,17 @@ if [ -z "${NVIDIA_DISABLE_REQUIRE-}" ]; then
     done
 fi
 
-if ! command -v nvidia-container-cli > /dev/null; then
+export USE_NVIDIA_CONTAINER_CLI=$(tac "${ENROOT_ENVIRON}" | grep -m1 "USE_NVIDIA_CONTAINER_CLI=" | cut -d= -f2-)
+USE_NVIDIA_CONTAINER_CLI=${USE_NVIDIA_CONTAINER_CLI:-true}
+
+if $USE_NVIDIA_CONTAINER_CLI && ! command -v nvidia-container-cli > /dev/null; then
     common::err "Command not found: nvidia-container-cli, see https://github.com/NVIDIA/libnvidia-container"
+fi
+if ! $USE_NVIDIA_CONTAINER_CLI && ! command -v nvidia-ctk > /dev/null; then
+    common::err "Command not found: nvidia-ctk, see https://github.com/NVIDIA/nvidia-container-toolkit"
+fi
+if ! $USE_NVIDIA_CONTAINER_CLI && ! command -v nvidia-cdi-hook > /dev/null; then
+    common::err "Command not found: nvidia-cdi-hook, see https://github.com/NVIDIA/nvidia-container-toolkit"
 fi
 if ! grep -q nvidia_uvm /proc/modules; then
     common::log WARN "Kernel module nvidia_uvm is not loaded. Make sure the NVIDIA device driver is installed and loaded."
@@ -83,4 +92,19 @@ if [[ " ${cli_args[@]} " =~ " --compute " ]]; then
     enroot-mount --root "${ENROOT_ROOTFS}" - <<< "/dev/nvidia-caps-imex-channels /dev/nvidia-caps-imex-channels none x-create=dir,bind,ro,nosuid,noexec,private,nofail,silent"
 fi
 
-exec nvidia-container-cli --user ${NVIDIA_DEBUG_LOG+--debug=/dev/stderr} configure "${cli_args[@]}" "${ENROOT_ROOTFS}"
+if $USE_NVIDIA_CONTAINER_CLI; then
+    common:log INFO "Injecting GPU support with nvidia-container-cli"
+    exec nvidia-container-cli --user ${NVIDIA_DEBUG_LOG+--debug=/dev/stderr} configure "${cli_args[@]}" "${ENROOT_ROOTFS}"
+    exit 0
+fi
+
+common:log INFO "Injecting GPU support with CDI"
+
+# Mount all device nodes / mounts from CDI spec
+nvidia-ctk cdi apply --mode fstab --device=${NVIDIA_VISIBLE_DEVICES} | enroot-mount --root "${ENROOT_ROOTFS}" -
+
+# Execute each hook from CDI spec
+hooks=$(nvidia-ctk cdi apply --mode hook --device ${NVIDIA_VISIBLE_DEVICES} --container-root ${ENROOT_ROOTFS})
+while IFS= read -r hook; do
+    eval "$hook" >/dev/null 2>&1
+done <<< "$hooks"
